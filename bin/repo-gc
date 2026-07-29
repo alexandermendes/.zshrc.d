@@ -1,0 +1,354 @@
+#!/usr/bin/env bash
+#
+# repo-gc — reclaim disk from dev repos and package-manager caches.
+#
+# Dry-run by default. Nothing is deleted unless you pass --apply.
+#
+#   repo-gc                 # report what could be freed
+#   repo-gc --apply         # free it
+#   repo-gc repos --apply   # repos only
+#   repo-gc caches --apply  # global caches only
+#
+# Repos: build artifacts and installed dependencies are removed only from
+# repos with no activity in --days (default 21). Anything that isn't
+# unconditionally regenerable must also be git-ignored to be touched.
+#
+# Caches: package-manager caches are pruned by age, keeping recent entries
+# so day-to-day installs stay warm.
+
+set -uo pipefail
+
+VERSION=1.0.0
+
+# ---------------------------------------------------------------- config ---
+
+ROOT="${REPO_GC_ROOT:-$HOME/Documents/Repositories}"
+REPO_DAYS="${REPO_GC_DAYS:-21}"
+CACHE_DAYS="${REPO_GC_CACHE_DAYS:-30}"
+MIN_MB="${REPO_GC_MIN_MB:-5}"
+NPM_CACHE_MAX_MB="${REPO_GC_NPM_MAX_MB:-4096}"
+LOG_FILE="${REPO_GC_LOG:-$HOME/.local/state/repo-gc/repo-gc.log}"
+
+APPLY=0
+QUIET=0
+ALL_REPOS=0
+MODE=all
+
+# Regenerable with no questions asked: removed from any idle repo. These names
+# are never source, and a lockfile or requirements file rebuilds them.
+ALWAYS_SAFE="node_modules venv .venv .turbo .expo .parcel-cache .nx __pycache__ .pytest_cache .ruff_cache .mypy_cache coverage .cxx .gradle"
+
+# Removed only when git-ignored, since these names also occur as real source.
+IGNORED_ONLY=".next .nuxt .svelte-kit .angular build dist out Pods DerivedData target"
+
+# --------------------------------------------------------------- helpers ---
+
+usage() {
+  sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'
+  cat <<EOF
+
+Commands:
+  all (default)         repos + caches
+  repos                 repo build artifacts and dependencies only
+  caches                global package-manager caches only
+
+Options:
+  --apply               actually delete (default is a dry run)
+  --days N              repo idle threshold in days (default $REPO_DAYS)
+  --cache-days N        cache entry age threshold in days (default $CACHE_DAYS)
+  --root PATH           repo root to scan (default $ROOT)
+  --min-mb N            ignore repo dirs smaller than this (default $MIN_MB)
+  --all-repos           include active repos too (nuclear; forces a reinstall)
+  -q, --quiet           only print the summary line
+  -h, --help            this
+  --version
+EOF
+}
+
+say()  { [ "$QUIET" -eq 1 ] || printf '%s\n' "$*"; }
+warn() { printf '%s\n' "$*" >&2; }
+
+# KB -> human readable
+human() {
+  awk -v k="$1" 'BEGIN {
+    split("KB MB GB TB", u, " "); i = 1
+    while (k >= 1024 && i < 4) { k /= 1024; i++ }
+    if (i == 1) printf "%d %s", k, u[i]; else printf "%.1f %s", k, u[i]
+  }'
+}
+
+# A file stamped N days in the past, for find -newer comparisons.
+make_ref() {
+  local days=$1 ref
+  ref=$(mktemp "${TMPDIR:-/tmp}/repo-gc-ref.XXXXXX") || return 1
+  touch -t "$(date -v-"${days}"d +%Y%m%d%H%M)" "$ref" || return 1
+  printf '%s' "$ref"
+}
+
+dir_kb() { du -sk "$1" 2>/dev/null | awk '{print $1}'; }
+
+# Emit a removal candidate: KB <tab> group <tab> path
+candidate() {
+  local kb=$1 group=$2 path=$3
+  [ -n "$kb" ] || return 0
+  printf '%s\t%s\t%s\n' "$kb" "$group" "$path" >>"$CANDIDATES"
+}
+
+# --------------------------------------------------------- repo scanning ---
+
+# find expression matching every removable dir name
+name_expr=()
+build_name_expr() {
+  local n first=1
+  for n in $ALWAYS_SAFE $IGNORED_ONLY; do
+    if [ "$first" -eq 1 ]; then
+      name_expr=(-name "$n"); first=0
+    else
+      name_expr=("${name_expr[@]}" -o -name "$n")
+    fi
+  done
+}
+
+is_always_safe() {
+  local n
+  for n in $ALWAYS_SAFE; do [ "$1" = "$n" ] && return 0; done
+  return 1
+}
+
+# Is this repo still being worked on?
+#
+# For git repos we ask git, not the filesystem: a checkout, pull or stash
+# rewrites mtimes across the whole tree, so file timestamps mark long-dormant
+# repos as busy. A recent commit or uncommitted work on tracked files is real
+# activity; nothing else is. Only non-git directories fall back to mtimes.
+repo_active() {
+  local repo=$1 last hit
+  if [ -d "$repo/.git" ]; then
+    last=$(git -C "$repo" log -1 --format=%ct 2>/dev/null)
+    if [ -n "$last" ] && [ "$last" -gt "$CUTOFF_EPOCH" ]; then
+      ACTIVE_REASON="committed"
+      return 0
+    fi
+    if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no 2>/dev/null | head -1)" ]; then
+      ACTIVE_REASON="uncommitted"
+      return 0
+    fi
+    return 1
+  fi
+  hit=$(find "$repo" -name .git -prune -o -name .DS_Store -prune -o \
+                     -type d \( "${name_expr[@]}" \) -prune -o \
+                     -type f -newer "$REPO_REF" -print -quit 2>/dev/null)
+  if [ -n "$hit" ]; then ACTIVE_REASON="modified"; return 0; fi
+  return 1
+}
+
+scan_repos() {
+  local repo rel last_commit active dir base kb total_idle=0 total_active=0
+  local shown_header=0
+
+  [ -d "$ROOT" ] || { warn "repo root not found: $ROOT"; return 0; }
+  build_name_expr
+
+  REPO_REF=$(make_ref "$REPO_DAYS") || return 1
+  CUTOFF_EPOCH=$(date -v-"${REPO_DAYS}"d +%s)
+
+  say "REPOSITORIES  ($ROOT, idle after ${REPO_DAYS}d)"
+  say ""
+
+  # Repos live one or two levels down (Org/repo, or repo).
+  for repo in "$ROOT"/*/ "$ROOT"/*/*/; do
+    [ -d "$repo" ] || continue
+    repo=${repo%/}
+    # A directory holding other repos is not itself a repo.
+    [ -d "$repo/.git" ] || [ -f "$repo/package.json" ] || \
+      [ -f "$repo/requirements.txt" ] || [ -f "$repo/pyproject.toml" ] || continue
+
+    rel=${repo#"$ROOT"/}
+    last_commit=$(git -C "$repo" log -1 --format=%cs 2>/dev/null || echo "-")
+
+    ACTIVE_REASON=""
+    if repo_active "$repo" && [ "$ALL_REPOS" -eq 0 ]; then
+      active=1
+    else
+      active=0
+    fi
+
+    local repo_kb=0 lines=""
+    while IFS= read -r dir; do
+      [ -n "$dir" ] || continue
+      base=$(basename "$dir")
+      if ! is_always_safe "$base"; then
+        # Only remove ambiguous names when git agrees they're disposable.
+        [ -d "$repo/.git" ] || continue
+        git -C "$repo" check-ignore -q "$dir" 2>/dev/null || continue
+      fi
+      kb=$(dir_kb "$dir")
+      [ -n "$kb" ] || continue
+      [ "$kb" -lt $((MIN_MB * 1024)) ] && continue
+      repo_kb=$((repo_kb + kb))
+      lines="$lines$kb	${dir#"$repo"/}
+"
+      [ "$active" -eq 0 ] && candidate "$kb" "repo:$rel" "$dir"
+    done <<EOF
+$(find "$repo" -name .git -prune -o -type d \( "${name_expr[@]}" \) -prune -print 2>/dev/null)
+EOF
+
+    [ "$repo_kb" -eq 0 ] && continue
+
+    if [ "$active" -eq 1 ]; then
+      total_active=$((total_active + repo_kb))
+      say "$(printf '  %-7s %-42s %-12s %10s  (kept: %s)' \
+        "active" "$rel" "$last_commit" "$(human "$repo_kb")" "$ACTIVE_REASON")"
+    else
+      total_idle=$((total_idle + repo_kb))
+      shown_header=1
+      say "$(printf '  %-7s %-42s %-12s %10s' \
+        "IDLE" "$rel" "$last_commit" "$(human "$repo_kb")")"
+      printf '%s' "$lines" | sort -rn | while IFS=$'\t' read -r kb dir; do
+        [ -n "$dir" ] && say "$(printf '          %-52s %10s' "$dir" "$(human "$kb")")"
+      done
+    fi
+  done
+
+  rm -f "$REPO_REF"
+  say ""
+  say "  reclaimable from idle repos: $(human "$total_idle")"
+  [ "$total_active" -gt 0 ] && \
+    say "  held by active repos:        $(human "$total_active")  (--all-repos to include)"
+  say ""
+}
+
+# -------------------------------------------------------- cache scanning ---
+
+# Add every child of DIR older than the cache cutoff.
+prune_children() {
+  local dir=$1 group=$2 type=${3:-d} entry kb
+  [ -d "$dir" ] || return 0
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    kb=$(dir_kb "$entry")
+    [ -n "$kb" ] && [ "$kb" -gt 0 ] && candidate "$kb" "$group" "$entry"
+  done <<EOF
+$(find "$dir" -mindepth 1 -maxdepth 1 -type "$type" ! -newer "$CACHE_REF" 2>/dev/null)
+EOF
+}
+
+scan_caches() {
+  local kb
+
+  CACHE_REF=$(make_ref "$CACHE_DAYS") || return 1
+
+  say "GLOBAL CACHES  (entries older than ${CACHE_DAYS}d)"
+  say ""
+
+  # Yarn v1 never evicts anything from this cache; it only grows.
+  prune_children "$HOME/Library/Caches/Yarn/v6" "yarn"
+
+  # npm's cacache has no age eviction, so it's all-or-nothing above a cap.
+  if [ -d "$HOME/.npm/_cacache" ]; then
+    kb=$(dir_kb "$HOME/.npm/_cacache")
+    if [ -n "$kb" ] && [ "$kb" -gt $((NPM_CACHE_MAX_MB * 1024)) ]; then
+      candidate "$kb" "npm (over ${NPM_CACHE_MAX_MB}MB cap, full clean)" "$HOME/.npm/_cacache"
+    fi
+  fi
+  prune_children "$HOME/.npm/_npx" "npx"
+
+  # Gradle: per-version caches and old wrapper distributions.
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case $(basename "$entry") in
+      [0-9]*)
+        kb=$(dir_kb "$entry")
+        [ -n "$kb" ] && candidate "$kb" "gradle (unused versions)" "$entry" ;;
+    esac
+  done <<EOF
+$(find "$HOME/.gradle/caches" -mindepth 1 -maxdepth 1 -type d ! -newer "$CACHE_REF" 2>/dev/null)
+EOF
+  prune_children "$HOME/.gradle/caches/build-cache-1" "gradle (build cache)" f
+  prune_children "$HOME/.gradle/wrapper/dists" "gradle (old distributions)"
+  if [ -d "$HOME/.gradle/daemon" ]; then
+    kb=$(dir_kb "$HOME/.gradle/daemon")
+    [ -n "$kb" ] && [ "$kb" -gt 1024 ] && candidate "$kb" "gradle (daemon logs)" "$HOME/.gradle/daemon"
+  fi
+
+  # Xcode: per-project build output, and symbols for devices you rarely use.
+  prune_children "$HOME/Library/Developer/Xcode/DerivedData" "xcode (derived data)"
+  prune_children "$HOME/Library/Developer/Xcode/iOS DeviceSupport" "xcode (device symbols)"
+  prune_children "$HOME/Library/Caches/CocoaPods" "cocoapods"
+
+  rm -f "$CACHE_REF"
+
+  # Report per group.
+  local total=0
+  if [ -s "$CANDIDATES" ]; then
+    while IFS=$'\t' read -r kb group; do
+      say "$(printf '  %-42s %10s' "$group" "$(human "$kb")")"
+      total=$((total + kb))
+    done <<EOF
+$(grep -v '^[0-9]*	repo:' "$CANDIDATES" | awk -F'\t' '{s[$2]+=$1} END {for (g in s) printf "%d\t%s\n", s[g], g}' | sort -rn)
+EOF
+  fi
+  say ""
+  say "  reclaimable from caches: $(human "$total")"
+  say ""
+}
+
+# --------------------------------------------------------------- removal ---
+
+do_remove() {
+  local kb group path total=0 count=0 failed=0
+  [ -s "$CANDIDATES" ] || { say "Nothing to remove."; return 0; }
+
+  while IFS=$'\t' read -r kb group path; do
+    [ -n "$path" ] || continue
+    case $path in
+      "$HOME"/*) ;;
+      *) warn "refusing to remove outside \$HOME: $path"; continue ;;
+    esac
+    if rm -rf "$path" 2>/dev/null; then
+      total=$((total + kb)); count=$((count + 1))
+    else
+      warn "failed to remove: $path"; failed=$((failed + 1))
+    fi
+  done <"$CANDIDATES"
+
+  local msg="repo-gc: removed $count paths, freed $(human "$total")"
+  [ "$failed" -gt 0 ] && msg="$msg ($failed failed)"
+  say "$msg"
+  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null
+  printf '%s  %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$msg" >>"$LOG_FILE"
+}
+
+# ------------------------------------------------------------------ main ---
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    all|repos|caches) MODE=$1 ;;
+    --apply)      APPLY=1 ;;
+    --days)       REPO_DAYS=$2; shift ;;
+    --cache-days) CACHE_DAYS=$2; shift ;;
+    --root)       ROOT=$2; shift ;;
+    --min-mb)     MIN_MB=$2; shift ;;
+    --all-repos)  ALL_REPOS=1 ;;
+    -q|--quiet)   QUIET=1 ;;
+    -h|--help)    usage; exit 0 ;;
+    --version)    echo "repo-gc $VERSION"; exit 0 ;;
+    *)            warn "unknown argument: $1"; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+CANDIDATES=$(mktemp "${TMPDIR:-/tmp}/repo-gc-cand.XXXXXX") || exit 1
+trap 'rm -f "$CANDIDATES"' EXIT
+
+say ""
+if [ "$MODE" = all ] || [ "$MODE" = repos ];  then scan_repos;  fi
+if [ "$MODE" = all ] || [ "$MODE" = caches ]; then scan_caches; fi
+
+TOTAL_KB=$(awk -F'\t' '{s+=$1} END {print s+0}' "$CANDIDATES")
+
+if [ "$APPLY" -eq 1 ]; then
+  do_remove
+else
+  printf 'Total reclaimable: %s   (dry run — pass --apply to delete)\n\n' "$(human "$TOTAL_KB")"
+fi
