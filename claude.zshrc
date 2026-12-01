@@ -13,10 +13,12 @@ claude() {
     done
 
     local account="not logged in"
+
     if [[ -f $state ]]; then
         account=$(jq -r '.oauthAccount.emailAddress // empty' "$state")
         account=${account:-not logged in}
     fi
+
     print -u2 "Starting Claude with the $label config ($account)"
 
     if [[ -n $config_dir ]]; then
